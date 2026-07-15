@@ -1,0 +1,7 @@
+Template_gui/
+Output/
+__pycache__/
+*.pyc
+.pytest_cache/
+wpmz_template.kml
+wpmz_waylines.wpml
