@@ -92,6 +92,7 @@ class MissionPoint:
     lat: float
     source_altitude: float | None = None
     name: str = ""
+    source_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -177,6 +178,184 @@ def read_source_points(source_path: Path) -> list[MissionPoint]:
     raise ValueError("Unsupported input. Choose a KML, KMZ, or SHP file.")
 
 
+def source_has_point_only_geometry(source_path: Path) -> bool:
+    """Return True when the source is made from point geometries, not an existing path."""
+    source_path = Path(source_path)
+    suffix = source_path.suffix.lower()
+    if suffix == ".kmz":
+        with zipfile.ZipFile(source_path, "r") as kmz:
+            kml_names = [name for name in kmz.namelist() if name.lower().endswith(".kml")]
+            if not kml_names:
+                raise ValueError(f"No KML file found inside {source_path}")
+            with tempfile.TemporaryDirectory() as tmp_name:
+                tmp_path = Path(tmp_name) / "source.kml"
+                tmp_path.write_bytes(kmz.read(kml_names[0]))
+                return source_has_point_only_geometry(tmp_path)
+    if suffix == ".kml":
+        tree = ET.parse(source_path)
+        root = tree.getroot()
+        has_line = any(parse_coordinates(node.text) for node in root.findall(".//kml:LineString/kml:coordinates", NS))
+        has_point = any(parse_coordinates(node.text) for node in root.findall(".//kml:Point/kml:coordinates", NS))
+        return has_point and not has_line
+    if suffix == ".shp":
+        try:
+            import geopandas as gpd
+        except ImportError as exc:
+            raise RuntimeError("Reading SHP files requires geopandas. Install the conda environment from environment.yml.") from exc
+
+        frame = gpd.read_file(source_path)
+        geometry_types = {
+            geometry.geom_type
+            for geometry in frame.geometry
+            if geometry is not None and not geometry.is_empty
+        }
+        return bool(geometry_types) and geometry_types.issubset({"Point", "MultiPoint"})
+    return False
+
+
+def source_has_polygon_geometry(source_path: Path) -> bool:
+    """Return True when the source contains polygon geometries."""
+    source_path = Path(source_path)
+    suffix = source_path.suffix.lower()
+    if suffix == ".kmz":
+        with zipfile.ZipFile(source_path, "r") as kmz:
+            kml_names = [name for name in kmz.namelist() if name.lower().endswith(".kml")]
+            if not kml_names:
+                raise ValueError(f"No KML file found inside {source_path}")
+            with tempfile.TemporaryDirectory() as tmp_name:
+                tmp_path = Path(tmp_name) / "source.kml"
+                tmp_path.write_bytes(kmz.read(kml_names[0]))
+                return source_has_polygon_geometry(tmp_path)
+    if suffix == ".kml":
+        tree = ET.parse(source_path)
+        root = tree.getroot()
+        return any(parse_coordinates(node.text) for node in root.findall(".//kml:Polygon//kml:outerBoundaryIs/kml:LinearRing/kml:coordinates", NS))
+    if suffix == ".shp":
+        try:
+            import geopandas as gpd
+        except ImportError as exc:
+            raise RuntimeError("Reading SHP files requires geopandas. Install the conda environment from environment.yml.") from exc
+
+        frame = gpd.read_file(source_path)
+        return any(
+            geometry is not None and not geometry.is_empty and geometry.geom_type in {"Polygon", "MultiPolygon"}
+            for geometry in frame.geometry
+        )
+    return False
+
+
+def generate_polygon_grid_points(source_path: Path, x_spacing_meters: float, y_spacing_meters: float) -> list[MissionPoint]:
+    """Create snake-ordered waypoint grids inside every polygon in a KML, KMZ, or SHP source."""
+    if x_spacing_meters <= 0 or y_spacing_meters <= 0:
+        raise ValueError("Waypoint spacing must be greater than 0 meters.")
+
+    try:
+        import geopandas as gpd
+        from shapely.geometry import Point, Polygon
+    except ImportError as exc:
+        raise RuntimeError("Polygon grids require geopandas and shapely. Install the conda environment from environment.yml.") from exc
+
+    source_path = Path(source_path)
+    suffix = source_path.suffix.lower()
+    if suffix == ".kmz":
+        with zipfile.ZipFile(source_path, "r") as kmz:
+            kml_names = [name for name in kmz.namelist() if name.lower().endswith(".kml")]
+            if not kml_names:
+                raise ValueError(f"No KML file found inside {source_path}")
+            with tempfile.TemporaryDirectory() as tmp_name:
+                tmp_path = Path(tmp_name) / "source.kml"
+                tmp_path.write_bytes(kmz.read(kml_names[0]))
+                return generate_polygon_grid_points(tmp_path, x_spacing_meters, y_spacing_meters)
+
+    if suffix == ".kml":
+        polygons = _read_kml_polygons(source_path)
+        frame = gpd.GeoDataFrame({"name": [name for name, _polygon in polygons]}, geometry=[polygon for _name, polygon in polygons], crs="EPSG:4326")
+    elif suffix == ".shp":
+        frame = gpd.read_file(source_path)
+        if frame.empty:
+            raise ValueError(f"No features found in {source_path}")
+        if frame.crs is None:
+            raise ValueError("The polygon shapefile has no CRS information.")
+        frame = frame[frame.geometry.notna() & ~frame.geometry.is_empty]
+        frame = frame[frame.geometry.geom_type.isin(["Polygon", "MultiPolygon"])]
+        if frame.empty:
+            raise ValueError(f"No polygon geometries found in {source_path}")
+        frame = frame.to_crs("EPSG:4326")
+    else:
+        raise ValueError("Unsupported polygon input. Choose a KML, KMZ, or SHP file.")
+
+    metric_crs = frame.estimate_utm_crs()
+    if metric_crs is None:
+        metric_crs = "EPSG:3857"
+    metric_frame = frame.to_crs(metric_crs)
+    grid_records: list[tuple[str, int, object]] = []
+    for source_index, row in enumerate(metric_frame.itertuples(), start=1):
+        geometry = row.geometry
+        name = str(getattr(row, "name", "") or source_index)
+        for polygon in _iter_polygons(geometry):
+            min_x, min_y, max_x, max_y = polygon.bounds
+            rows: list[list[object]] = []
+            y = min_y
+            while y <= max_y + 1e-9:
+                row_points = []
+                x = min_x
+                while x <= max_x + 1e-9:
+                    point = Point(x, y)
+                    if polygon.covers(point):
+                        row_points.append(point)
+                    x += x_spacing_meters
+                if len(rows) % 2:
+                    row_points.reverse()
+                rows.append(row_points)
+                y += y_spacing_meters
+            for point in (point for row_points in rows for point in row_points):
+                grid_records.append((name, source_index, point))
+
+    if not grid_records:
+        raise ValueError("No grid waypoints were created. Use a smaller spacing or larger polygon.")
+
+    grid_frame = gpd.GeoDataFrame(
+        {"name": [name for name, _source_index, _point in grid_records], "source_index": [source_index for _name, source_index, _point in grid_records]},
+        geometry=[point for _name, _source_index, point in grid_records],
+        crs=metric_crs,
+    ).to_crs("EPSG:4326")
+    return [
+        MissionPoint(lon=float(row.geometry.x), lat=float(row.geometry.y), name=str(row.name), source_index=int(row.source_index))
+        for row in grid_frame.itertuples()
+    ]
+
+
+def _read_kml_polygons(source_kml: Path):
+    try:
+        from shapely.geometry import Polygon
+    except ImportError as exc:
+        raise RuntimeError("Reading KML polygons requires shapely. Install the conda environment from environment.yml.") from exc
+
+    tree = ET.parse(source_kml)
+    root = tree.getroot()
+    polygons = []
+    for placemark_index, placemark in enumerate(root.findall(".//kml:Placemark", NS), start=1):
+        name_element = placemark.find("kml:name", NS)
+        name = (name_element.text or "").strip() if name_element is not None else str(placemark_index)
+        for coordinates_node in placemark.findall(".//kml:Polygon//kml:outerBoundaryIs/kml:LinearRing/kml:coordinates", NS):
+            coords = parse_coordinates(coordinates_node.text)
+            if len(coords) < 4:
+                continue
+            polygon = Polygon([(lon, lat) for lon, lat, _alt in coords])
+            if polygon.is_valid and not polygon.is_empty:
+                polygons.append((name, polygon))
+    if not polygons:
+        raise ValueError(f"No Polygon coordinates found in {source_kml}")
+    return polygons
+
+
+def _iter_polygons(geometry):
+    if geometry.geom_type == "Polygon":
+        yield geometry
+    elif geometry.geom_type == "MultiPolygon":
+        yield from geometry.geoms
+
+
 def _read_kml_points(source_kml: Path) -> list[MissionPoint]:
     tree = ET.parse(source_kml)
     root = tree.getroot()
@@ -251,6 +430,53 @@ def order_points_logically(points: list[MissionPoint]) -> list[MissionPoint]:
     return ordered
 
 
+def generate_buffer_grid_points(
+    points: list[MissionPoint],
+    radius_meters: float,
+    x_spacing_meters: float,
+    y_spacing_meters: float,
+) -> list[MissionPoint]:
+    """Create a snake-ordered grid of points inside a circular buffer around each source point."""
+    if radius_meters <= 0:
+        raise ValueError("Buffer radius must be greater than 0 meters.")
+    if x_spacing_meters <= 0 or y_spacing_meters <= 0:
+        raise ValueError("Waypoint spacing must be greater than 0 meters.")
+
+    grid_points: list[MissionPoint] = []
+    for source_index, center in enumerate(points, start=1):
+        meters_per_degree_lat = 111_320.0
+        meters_per_degree_lon = max(1e-9, meters_per_degree_lat * math.cos(math.radians(center.lat)))
+        y_steps = max(0, math.floor(radius_meters / y_spacing_meters))
+
+        rows: list[list[MissionPoint]] = []
+        for y_step in range(-y_steps, y_steps + 1):
+            dy = y_step * y_spacing_meters
+            max_dx = math.sqrt(max(0.0, radius_meters**2 - dy**2))
+            x_steps = max(0, math.floor(max_dx / x_spacing_meters))
+            row: list[MissionPoint] = []
+            for x_step in range(-x_steps, x_steps + 1):
+                dx = x_step * x_spacing_meters
+                if math.hypot(dx, dy) > radius_meters + 1e-9:
+                    continue
+                row.append(
+                    MissionPoint(
+                        lon=center.lon + dx / meters_per_degree_lon,
+                        lat=center.lat + dy / meters_per_degree_lat,
+                        source_altitude=center.source_altitude,
+                        name=center.name,
+                        source_index=source_index,
+                    )
+                )
+            if (y_step + y_steps) % 2:
+                row.reverse()
+            rows.append(row)
+        grid_points.extend(point for row in rows for point in row)
+
+    if not grid_points:
+        raise ValueError("No grid waypoints were created. Use a smaller spacing or larger radius.")
+    return grid_points
+
+
 def _point_distance_meters(a: MissionPoint, b: MissionPoint) -> float:
     lon1, lat1 = math.radians(a.lon), math.radians(a.lat)
     lon2, lat2 = math.radians(b.lon), math.radians(b.lat)
@@ -287,16 +513,17 @@ def build_altitude_profile(
     waypoints: list[MissionWaypoint] = []
     waypoint_actions = tuple(action for action in actions if action.enabled)
     for source_index, point in enumerate(points, start=1):
+        point_source_index = point.source_index or source_index
         if settings.altitude_profile:
             waypoints.extend(
                 [
-                    MissionWaypoint(point.lon, point.lat, settings.flight_height, (), source_index, point.name),
-                    MissionWaypoint(point.lon, point.lat, settings.photo_height, waypoint_actions, source_index, point.name),
-                    MissionWaypoint(point.lon, point.lat, settings.flight_height, (), source_index, point.name),
+                    MissionWaypoint(point.lon, point.lat, settings.flight_height, (), point_source_index, point.name),
+                    MissionWaypoint(point.lon, point.lat, settings.photo_height, waypoint_actions, point_source_index, point.name),
+                    MissionWaypoint(point.lon, point.lat, settings.flight_height, (), point_source_index, point.name),
                 ]
             )
         else:
-            waypoints.append(MissionWaypoint(point.lon, point.lat, settings.photo_height, waypoint_actions, source_index, point.name))
+            waypoints.append(MissionWaypoint(point.lon, point.lat, settings.photo_height, waypoint_actions, point_source_index, point.name))
     return waypoints
 
 
